@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>Vocab Racer — ENG⇄KOR (fixed)</title>
+<style>
+  :root{
+    --bg:#0b1020; --road:#121a33; --line:#ffffff22;
+    --panel:#ffffff12; --ink:#eef3ff;
+    --ok:#16f59a; --bad:#ff8b8b; --warn:#ffe58a;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;color:var(--ink);font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;background:radial-gradient(1200px 600px at 50% 10%, #141c34, var(--bg) 75%)}
+  .wrap{max-width:980px;margin:0 auto;padding:12px}
+  header{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  h1{font-size:18px;margin:0}
+  .panel{border:1px solid var(--line);border-radius:14px;background:var(--panel);backdrop-filter:blur(4px);padding:8px 10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .pill{border:1px solid var(--line);border-radius:999px;padding:4px 10px;font-weight:800;background:#00000030}
+  label.pill{display:flex;align-items:center;gap:6px;cursor:pointer}
+  canvas{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:12px;background:linear-gradient(#0f1630,#0b1020)}
+  .hint{opacity:.75;font-size:12px}
+  .btn{padding:6px 10px;border:1px solid var(--line);border-radius:10px;background:#00000030;color:#fff;cursor:pointer}
+  .btn:active{filter:brightness(.95)}
+  .center{display:flex;justify-content:center;gap:10px;margin-top:8px}
+  .toast{position:absolute;left:50%;top:10px;transform:translateX(-50%);background:#000a;padding:6px 10px;border-radius:10px;border:1px solid #ffffff22;font-weight:700;opacity:0;transition:opacity .2s}
+  .toast.show{opacity:1}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>🚗 Vocab Racer — ENG⇄KOR</h1>
+      <div class="hint">←/→ (A/D) đổi làn • R chơi lại • Space tạm dừng</div>
+    </header>
+    <div class="panel">
+      <span class="pill">Điểm: <b id="score">0</b></span>
+      <span class="pill">Tim: <b id="lives">❤️❤️❤️</b></span>
+      <span class="pill">Tốc độ: <b id="spd">1.0x</b></span>
+      <span class="pill">Câu hỏi: <b id="qword">—</b></span>
+      <label class="pill"><input type="checkbox" id="dir"> Học KO→EN</label>
+      <button class="btn" id="restart">Chơi lại</button>
+    </div>
+    <canvas id="game" width="960" height="600"></canvas>
+    <div class="center">
+      <button class="btn" id="left">⬅️ Trái</button>
+      <button class="btn" id="pause">⏯ Tạm dừng</button>
+      <button class="btn" id="right">Phải ➡️</button>
+    </div>
+  </div>
+
+  <div class="toast" id="toast">정답!</div>
+
+<script>
+(()=>{
+// ====== TỪ VỰNG ENG↔KOR ======
+const DECK = [
+  {en:"apple", ko:"사과"}, {en:"banana", ko:"바나나"}, {en:"orange", ko:"오렌지"},
+  {en:"grape", ko:"포도"}, {en:"lemon", ko:"레몬"}, {en:"water", ko:"물"},
+  {en:"book", ko:"책"}, {en:"pen", ko:"펜"}, {en:"chair", ko:"의자"},
+  {en:"table", ko:"테이블"}, {en:"car", ko:"자동차"}, {en:"bus", ko:"버스"},
+  {en:"house", ko:"집"}, {en:"school", ko:"학교"}, {en:"dog", ko:"개"},
+  {en:"cat", ko:"고양이"}, {en:"bird", ko:"새"}, {en:"milk", ko:"우유"},
+  {en:"coffee", ko:"커피"}, {en:"tea", ko:"차"}, {en:"bread", ko:"빵"},
+  {en:"egg", ko:"달걀"}, {en:"rice", ko:"밥"}, {en:"teacher", ko:"선생님"},
+  {en:"student", ko:"학생"}, {en:"phone", ko:"전화"}, {en:"computer", ko:"컴퓨터"}
+];
+
+// ——— Utility: shuffle queue to avoid repeats
+function shuffle(a){ for(let i=a.length-1;i>0;i--){ const j=(Math.random()* (i+1))|0; [a[i],a[j]]=[a[j],a[i]]; } return a; }
+let queue = shuffle([...DECK]); // will refill when empty
+
+// ====== CANVAS & UI ======
+const cvs = document.getElementById('game');
+const ctx = cvs.getContext('2d');
+const W=cvs.width, H=cvs.height;
+
+const ui = {
+  score: document.getElementById('score'),
+  lives: document.getElementById('lives'),
+  spd:   document.getElementById('spd'),
+  qword: document.getElementById('qword'),
+  dir:   document.getElementById('dir'),
+  toast: document.getElementById('toast')
+};
+
+// ====== Controls ======
+const keys={};
+addEventListener('keydown', e=>{ keys[e.key.toLowerCase()]=true; if(e.key===' ') e.preventDefault(); });
+addEventListener('keyup',   e=>{ keys[e.key.toLowerCase()]=false; });
+document.getElementById('left').addEventListener('click', ()=> laneLeft());
+document.getElementById('right').addEventListener('click',()=> laneRight());
+document.getElementById('pause').addEventListener('click',()=> togglePause());
+document.getElementById('restart').addEventListener('click',()=> restart());
+
+// ====== Game state ======
+const LANES = [W*0.22, W*0.50, W*0.78]; // lane x-center
+const car = { lane:1, x:LANES[1], y:H-110, w:52, h:90, sway:0 };
+let roadOffset=0, speed=120, targetSpeed=120, maxSpeed=300; // ↓ chậm hơn
+let score=0, lives=3, playing=true, paused=false;
+let obstacles=[]; // {y, laneCorrect, opts:[str,str,str], question:{prompt,correct}}
+let nextAt=0; // distance to next barrier
+let lastQuestionKey = null;
+
+// ====== Helpers ======
+const rnd=(a,b)=>Math.random()*(b-a)+a;
+function setToast(text,color="#fff"){ ui.toast.textContent=text; ui.toast.style.color=color; ui.toast.classList.add('show'); clearTimeout(setToast._t); setToast._t=setTimeout(()=>ui.toast.classList.remove('show'), 650); }
+function hearts(n){ return (n>0?'❤️'.repeat(n):'💀'); }
+
+// Pick 2 wrong answers (unique, not equal to correct)
+function sampleWrongs(correct, key){
+  const pool = DECK.map(v=>v[key]).filter(v=>v!==correct);
+  shuffle(pool);
+  const wrongs = [];
+  for(const p of pool){ if(!wrongs.includes(p)){ wrongs.push(p); if(wrongs.length===2) break; } }
+  // fallback in rare case
+  while(wrongs.length<2) wrongs.push('—');
+  return wrongs;
+}
+
+// ====== Question/Obstacle spawn (uses queue) ======
+function makeObstacle(){
+  // refill queue if empty
+  if(queue.length===0) queue = shuffle([...DECK]);
+
+  // take next different from lastQuestionKey
+  let item = queue.shift();
+  const askK2E = ui.dir.checked; // KO→EN?
+  const promptKey = askK2E? 'ko':'en';
+  const answerKey = askK2E? 'en':'ko';
+
+  // avoid same prompt twice in a row
+  let tries=0;
+  while(lastQuestionKey && item[promptKey]===lastQuestionKey && tries<5){
+    queue.push(item); item = queue.shift(); tries++;
+  }
+  lastQuestionKey = item[promptKey];
+
+  const prompt = item[promptKey];
+  const correct = item[answerKey];
+  const wrongs = sampleWrongs(correct, answerKey);
+  const options = shuffle([correct, wrongs[0], wrongs[1]]);
+  const laneCorrect = options.indexOf(correct); // 0..2
+
+  obstacles.push({
+    y: -80, laneCorrect,
+    opts: options,
+    question: {prompt, correct, askK2E}
+  });
+  ui.qword.textContent = prompt; // HUD always shows current prompt
+}
+
+// ====== Car control ======
+function laneLeft(){ car.lane=Math.max(0, car.lane-1); car.x=LANES[car.lane]; car.sway=-8; }
+function laneRight(){ car.lane=Math.min(2, car.lane+1); car.x=LANES[car.lane]; car.sway=8; }
+function togglePause(){ if(!playing) return; paused=!paused; setToast(paused?'⏸ Tạm dừng':'▶️ Tiếp tục', paused?'var(--warn)':'#fff'); }
+
+// ====== Update ======
+let last = performance.now();
+function step(ts){
+  const dt = Math.min(0.033, (ts-last)/1000); last = ts;
+  if(playing && !paused){
+    // keyboard lanes (1 lần nhấn = 1 lane)
+    if((keys['arrowleft']||keys['a'])) { laneLeft(); keys['arrowleft']=keys['a']=false; }
+    if((keys['arrowright']||keys['d'])){ laneRight(); keys['arrowright']=keys['d']=false; }
+    if(keys[' ']){ togglePause(); keys[' ']=false; }
+    if(keys['r']){ restart(); keys['r']=false; }
+
+    // speed ease
+    speed += (targetSpeed - speed) * 0.06;
+    roadOffset = (roadOffset + speed*dt) % 40;
+
+    // spawn obstacles đều đặn hơn và rõ ràng
+    nextAt -= speed*dt;
+    if(nextAt <= 0){
+      makeObstacle();
+      nextAt = rnd(380, 520); // xa hơn 1 chút → dễ nhìn & chậm hơn
+    }
+
+    // move obstacles
+    for(const o of obstacles){ o.y += speed*dt; }
+
+    // resolve at car position
+    for(const o of obstacles){
+      if(o.done) continue;
+      if(o.y+20 >= car.y-10 && o.y <= car.y+10){
+        if(car.lane === o.laneCorrect){
+          score += 10;
+          targetSpeed = Math.min(maxSpeed, targetSpeed + 15); // + nhỏ hơn
+          setToast('정답! +10', 'var(--ok)');
+        }else{
+          lives -= 1;
+          targetSpeed = Math.max(100, targetSpeed - 70); // - rõ ràng nhưng vẫn chậm
+          setToast('오답! -1❤', 'var(--bad)');
+          if(lives<=0){ playing=false; }
+        }
+        o.done = true;
+      }
+    }
+
+    // cleanup off-screen
+    obstacles = obstacles.filter(o => o.y < H+120);
+
+    // sway decay
+    car.sway *= 0.85;
+  }
+
+  draw();
+  requestAnimationFrame(step);
+}
+
+// ====== Draw ======
+function drawRoad(){
+  const margin=120;
+  ctx.fillStyle= '#0a1430';
+  ctx.fillRect(0,0,W,H);
+  ctx.fillStyle= '#101733';
+  ctx.fillRect(margin,0,W-2*margin,H);
+
+  // side stripes
+  ctx.fillStyle='#23325a';
+  ctx.fillRect(margin-10,0,10,H);
+  ctx.fillRect(W-margin,0,10,H);
+
+  // dashed lane lines
+  ctx.strokeStyle='#2f3f6f';
+  ctx.lineWidth=4; ctx.setLineDash([18,18]);
+  [0.34, 0.66].forEach(t=>{
+    const x = margin + (W-2*margin)*t;
+    ctx.beginPath(); ctx.moveTo(x, (40-roadOffset)); ctx.lineTo(x, H); ctx.stroke();
+  });
+  ctx.setLineDash([]);
+}
+
+function drawCar(){
+  const x = car.x, y = car.y;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate((car.sway||0)*Math.PI/1800);
+  // body
+  ctx.fillStyle='#7cc6ff';
+  ctx.fillRect(-22,-40,44,80);
+  // cockpit
+  ctx.fillStyle='#eaf7ff'; ctx.fillRect(-14,-28,28,22);
+  // bumper
+  ctx.fillStyle='#a0e4ff'; ctx.fillRect(-20,28,40,10);
+  // wheels
+  ctx.fillStyle='#111'; ctx.fillRect(-26,-22,8,22); ctx.fillRect(18,-22,8,22);
+  ctx.fillRect(-26,8,8,22); ctx.fillRect(18,8,8,22);
+  ctx.restore();
+}
+
+function drawObstacle(o){
+  const y = o.y;
+  // Gate bar
+  ctx.fillStyle='#2b355a';
+  ctx.fillRect(120, y-8, W-240, 16);
+
+  // three panels aligned with lanes
+  const questionTitle = o.question.askK2E ? '뜻이 같은 영어는?' : '뜻이 같은 한국어는?';
+  // static prompt box (always visible near the gate)
+  ctx.fillStyle='#0009';
+  ctx.fillRect(W/2-200, y-106, 400, 32);
+  ctx.fillStyle='#ffe58a';
+  ctx.font='bold 16px system-ui';
+  ctx.textAlign='center';
+  ctx.fillText(`${questionTitle}  |  ${o.question.prompt}`, W/2, y-85);
+
+  for(let i=0;i<3;i++){
+    const cx = LANES[i], w=230, h=58;
+    // neutral background, highlight correct subtly to debug? (giữ bí mật: không highlight)
+    ctx.fillStyle = '#1b2446';
+    ctx.fillRect(cx-w/2, y-54, w, h);
+    ctx.strokeStyle = 'rgba(255,255,255,.18)'; ctx.strokeRect(cx-w/2, y-54, w, h);
+
+    ctx.fillStyle='#fff';
+    ctx.font='600 20px system-ui';
+    ctx.textAlign='center';
+    // wrap text if long
+    wrapText(o.opts[i], cx, y-22, 200, 22);
+  }
+}
+
+// simple wrapText for canvas
+function wrapText(text, x, y, maxWidth, lineHeight){
+  const words = (''+text).split(' ');
+  let line = '';
+  for(let n=0;n<words.length;n++){
+    const test = line + words[n] + ' ';
+    if (ctx.measureText(test).width > maxWidth && n>0){
+      ctx.fillText(line, x, y);
+      line = words[n] + ' ';
+      y += lineHeight;
+    } else {
+      line = test;
+    }
+  }
+  ctx.fillText(line, x, y);
+}
+
+function drawHUD(){
+  ui.score.textContent = score;
+  ui.lives.textContent = hearts(lives);
+  ui.spd.textContent   = (speed/120).toFixed(1)+'x';
+  // HUD câu hỏi: lấy câu chưa trả lời gần nhất
+  const next = obstacles.find(o=>!o.done);
+  ui.qword.textContent = next ? next.question.prompt : '—';
+}
+
+function draw(){
+  drawRoad();
+  for(const o of obstacles){ drawObstacle(o); }
+  drawCar();
+
+  if(!playing || paused){
+    ctx.fillStyle='rgba(0,0,0,.45)';
+    ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='#fff';
+    ctx.textAlign='center';
+    ctx.font='28px system-ui';
+    if(paused) ctx.fillText('⏸ Tạm dừng — Space để tiếp tục', W/2, H/2);
+    else ctx.fillText(lives<=0?'💥 Thua rồi!':'', W/2, H/2);
+    ctx.font='18px system-ui';
+    if(!playing) ctx.fillText('Nhấn R để chơi lại', W/2, H/2+28);
+  }
+
+  drawHUD();
+}
+
+// ====== Restart ======
+function restart(){
+  obstacles.length=0; nextAt=0;
+  speed=120; targetSpeed=120; score=0; lives=3; playing=true; paused=false;
+  car.lane=1; car.x=LANES[1]; car.sway=0; roadOffset=0;
+  lastQuestionKey=null;
+  setToast('Bắt đầu! Chọn đúng làn để vượt nhé','var(--warn)');
+}
+
+// ====== Events ======
+addEventListener('keydown', e=>{
+  if(e.key==='ArrowLeft'||e.key==='a') e.preventDefault();
+  if(e.key==='ArrowRight'||e.key==='d') e.preventDefault();
+  if(e.key.toLowerCase()==='r'){ e.preventDefault(); restart(); }
+  if(e.code==='Space'){ e.preventDefault(); togglePause(); }
+});
+
+// start
+restart();
+requestAnimationFrame(step);
+
+})();
+</script>
+</body>
+</html>
